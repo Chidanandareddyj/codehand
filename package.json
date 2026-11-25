@@ -1,6 +1,6 @@
 {
   "name": "codehand",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Let an AI bot hand coding work to OpenCode on the same computer, via MCP or CLI.",
   "type": "module",
   "license": "MIT",
