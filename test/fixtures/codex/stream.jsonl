@@ -1,0 +1,4 @@
+{"type":"thread.started","thread_id":"11111111-2222-3333-4444-555555555555"}
+{"type":"item.completed","item":{"type":"agent_message","text":"SUMMARY:\n- changed foo.ts"}}
+{"type":"item.completed","item":{"type":"file_change","path":"src/foo.ts","status":"completed"}}
+{"type":"turn.completed","usage":{"input_tokens":20,"output_tokens":8}}

@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { FREE_MODEL, openCodeAdapter } from "../adapters/opencode.js";
+import { allAdapters, getAdapter } from "../adapters/registry.js";
 import { isJobId, jobDir, newJobId, nowIso, runtimeLimits } from "./config.js";
 import {
   createJob,
@@ -21,9 +21,14 @@ import { atomicWriteText } from "./store.js";
 import { recentLines } from "./summarize.js";
 import {
   err,
+  isAgentId,
+  isDelegateTarget,
   isTerminal,
   ok,
+  withClearedAgentPid,
+  type AgentId,
   type CodehandError,
+  type DelegateTarget,
   type Job,
   type Mode,
   type Preference,
@@ -37,6 +42,7 @@ export interface StartInput {
   repo: string;
   mode?: Mode;
   model?: string;
+  agent?: string;
   baseBranch?: string;
   checks?: string[];
   remember?: boolean;
@@ -56,6 +62,8 @@ export type StartOutcome = { kind: "preference"; preference: Preference } | Task
 export interface TaskSummary {
   id: string;
   status: Job["status"];
+  agent: Job["agent"];
+  model?: string;
   repo: string;
   prompt: string;
   updatedAt: string;
@@ -118,14 +126,13 @@ export async function reconcile(id: string): Promise<Job | null> {
   const updated = await updateJob(id, (current) => {
     if (current.status !== "running") return current;
     const endedAt = nowIso();
-    if (current.cancelRequested) return { ...current, status: "cancelled", endedAt, pid: undefined };
-    return {
+    if (current.cancelRequested) return withClearedAgentPid({ ...current, status: "cancelled", endedAt });
+    return withClearedAgentPid({
       ...current,
       status: "failed",
       endedAt,
-      pid: undefined,
       error: { kind: "crashed", message: "The runner stopped without finishing." },
-    };
+    });
   });
   if (updated.status === "failed") {
     writeTerminalResult(updated, "failed", updated.error?.message ?? "The runner stopped without finishing.");
@@ -177,51 +184,120 @@ async function waitFor(id: string, waitSeconds: number): Promise<TaskView> {
   return current;
 }
 
-async function ensureAgent(): Promise<CodehandError | null> {
-  const detected = await openCodeAdapter.detect();
+async function installedAgentIds(): Promise<AgentId[]> {
+  const detected = await Promise.all(
+    allAdapters().map(async (adapter) => ({ id: adapter.id, installed: (await adapter.detect()).installed })),
+  );
+  return detected.filter((item) => item.installed).map((item) => item.id);
+}
+
+function parseDelegate(input: StartInput): Result<DelegateTarget | undefined> {
+  const delegate = input.delegate;
+  const agent = input.agent;
+  if (delegate && !isDelegateTarget(delegate)) {
+    return err("bad_input", "Delegate must be an agent id (opencode, claude, codex, antigravity) or self.");
+  }
+  if (agent && !isAgentId(agent)) {
+    return err("bad_input", "Agent must be opencode, claude, codex, or antigravity.");
+  }
+  if (
+    delegate &&
+    isDelegateTarget(delegate) &&
+    agent &&
+    isAgentId(agent) &&
+    delegate !== "self" &&
+    delegate !== agent
+  ) {
+    return err("bad_input", "agent and delegate disagree. Pass one agent id.");
+  }
+  if (delegate && isDelegateTarget(delegate)) return ok(delegate);
+  if (agent && isAgentId(agent)) return ok(agent);
+  return ok(undefined);
+}
+
+async function resolveDelegate(input: StartInput): Promise<Result<DelegateTarget>> {
+  const parsed = parseDelegate(input);
+  if (!parsed.ok) return parsed;
+  if (parsed.value) return ok(parsed.value);
+  const pref = getPreference();
+  if (pref?.delegate) return ok(pref.delegate);
+  const installed = await installedAgentIds();
+  if (installed.length === 1 && installed[0]) return ok(installed[0]);
+  if (installed.length === 0) {
+    return err(
+      "not_installed",
+      "No coding agent is installed. Ask the user which one to install (OpenCode, Claude Code, Codex, or Antigravity).",
+    );
+  }
+  return err(
+    "bad_input",
+    "Ask the user which coding agent to use. coding_agents lists the ones installed on this computer.",
+  );
+}
+
+async function ensureAgent(agent: AgentId): Promise<CodehandError | null> {
+  const adapter = getAdapter(agent);
+  const detected = await adapter.detect();
   if (!detected.installed) {
     return {
       kind: "not_installed",
-      message: "OpenCode is not installed. Ask the user before installing it.",
+      message: `${adapter.displayName} is not installed. Ask the user before installing it.`,
     };
   }
   return null;
 }
 
+function rememberedPreference(
+  delegate: DelegateTarget,
+  model: string | undefined,
+  previous: Preference | null,
+): Preference {
+  const modelsByAgent = { ...(previous?.modelsByAgent ?? {}) };
+  if (delegate !== "self" && model) modelsByAgent[delegate] = model;
+  return {
+    delegate,
+    model: delegate === "self" ? undefined : model,
+    ...(Object.keys(modelsByAgent).length > 0 ? { modelsByAgent } : {}),
+    savedAt: nowIso(),
+  };
+}
+
 export async function startTask(input: StartInput): Promise<Result<StartOutcome>> {
-  if (input.delegate && input.delegate !== "opencode" && input.delegate !== "self") {
-    return err("bad_input", "Delegate must be opencode or self.");
-  }
-  if (input.delegate !== "self") {
+  const chosen = await resolveDelegate(input);
+  if (!chosen.ok) return chosen;
+  if (chosen.value !== "self") {
     const invalid = validateTask(input);
     if (invalid) return err(invalid.kind, invalid.message);
   }
   if (input.remember) {
-    savePreference({
-      delegate: input.delegate === "self" ? "self" : "opencode",
-      model: input.model,
-      savedAt: nowIso(),
-    });
+    savePreference(rememberedPreference(chosen.value, input.model, getPreference()));
   }
-  if (input.delegate === "self") {
+  if (chosen.value === "self") {
     const preference = getPreference();
     if (!preference) return err("bad_input", "No preference was saved.");
     return ok({ kind: "preference", preference });
   }
-  const agentError = await ensureAgent();
+  const agent = chosen.value;
+  const adapter = getAdapter(agent);
+  const agentError = await ensureAgent(agent);
   if (agentError) return err(agentError.kind, agentError.message);
 
   const pref = getPreference();
-  const model = input.model ?? pref?.model ?? FREE_MODEL;
+  const auth = await adapter.authStatus();
+  const model =
+    input.model ??
+    pref?.modelsByAgent?.[agent] ??
+    (pref?.delegate === agent ? pref.model : undefined) ??
+    adapter.defaultModel(auth);
 
   const repo = await resolveRepo(input.repo, input.baseBranch);
   if (!repo.ok) return repo;
   const id = newJobId();
   const stamp = nowIso();
-  const detected = await openCodeAdapter.detect();
+  const detected = await adapter.detect();
   createJob({
     id,
-    agent: "opencode",
+    agent,
     mode: input.mode ?? "edit",
     model,
     promptPreview: redact(input.prompt.trim().slice(0, 80)),
@@ -263,6 +339,8 @@ export async function checkTask(input: {
       .map((job) => ({
         id: job.id,
         status: job.status,
+        agent: job.agent,
+        model: job.model,
         repo: job.repo.input,
         prompt: job.promptPreview,
         updatedAt: job.updatedAt,
@@ -294,7 +372,8 @@ export async function replyTask(input: {
       return current;
     }
     if (!current.sessionId) {
-      rejectedReason = "This task has no OpenCode session to continue.";
+      const name = getAdapter(current.agent).displayName;
+      rejectedReason = `This task has no ${name} session to continue.`;
       return current;
     }
     if (current.cleaned || !fs.existsSync(current.workdir)) {
@@ -303,12 +382,10 @@ export async function replyTask(input: {
     }
     const turn = current.turn + 1;
     writeUserPrompt(current.id, turn, input.message);
-    return {
+    return withClearedAgentPid({
       ...current,
       status: "queued",
       turn,
-      pid: undefined,
-      opencodePid: undefined,
       endedAt: undefined,
       startedAt: undefined,
       heartbeatAt: undefined,
@@ -316,7 +393,7 @@ export async function replyTask(input: {
       cancelRequested: undefined,
       model: input.model ?? current.model,
       promptPreview: redact(input.message.trim().slice(0, 80)),
-    };
+    });
   });
   if (rejectedReason) return err("bad_input", rejectedReason);
   await pumpQueue();

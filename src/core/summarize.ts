@@ -73,7 +73,7 @@ export function buildResult(input: {
       questionMatch && input.status !== "failed" && input.status !== "cancelled"
         ? "needs_input"
         : input.status,
-    summary: summary || input.fallbackSummary || "OpenCode finished without a summary.",
+    summary: summary || input.fallbackSummary || "The coding agent finished without a summary.",
     question: questionMatch?.[1]?.trim(),
     warning: input.warning,
     filesChanged: input.files,

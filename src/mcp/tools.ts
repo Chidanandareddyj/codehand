@@ -1,6 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { describeAgents } from "../core/agents.js";
+import { describeAgents, listAgentModels } from "../core/agents.js";
 import { finishTask } from "../core/finish.js";
 import { checkTask, getOutput, replyTask, startTask } from "../core/jobs.js";
 import { redactDeep } from "../core/redact.js";
@@ -9,11 +9,24 @@ import {
   respondData,
   respondError,
   respondList,
+  respondModels,
   respondTask,
   type Rendered,
 } from "../core/respond.js";
 import { apiKeyHelp, checkLogin, installAgent, startLogin } from "../core/setup.js";
 import type { Result } from "../core/types.js";
+import type { LoginMethod } from "../adapters/types.js";
+
+const AGENT = z.enum(["opencode", "claude", "codex", "antigravity"]);
+const DELEGATE = z.enum(["opencode", "claude", "codex", "antigravity", "self"]);
+const LOGIN = z.enum([
+  "chatgpt_device",
+  "github_copilot",
+  "claude_oauth",
+  "codex_device",
+  "antigravity_login",
+  "api_key_env",
+]);
 
 function toolResult(rendered: Rendered<unknown>) {
   return {
@@ -27,15 +40,22 @@ function fromResult<T>(result: Result<T>, render: (value: T) => Rendered<unknown
   return toolResult(render(result.value));
 }
 
-function setupCheckNext(auth: string): string {
-  if (auth === "ready") return "OpenCode is signed in and ready.";
+function defaultLogin(agent?: string): LoginMethod {
+  if (agent === "claude") return "claude_oauth";
+  if (agent === "codex") return "codex_device";
+  if (agent === "antigravity") return "antigravity_login";
+  return "chatgpt_device";
+}
+
+function setupCheckNext(auth: string, name: string): string {
+  if (auth === "ready") return `${name} is signed in and ready.`;
   if (auth === "env_only") {
-    return "Environment API key(s) detected. Free models are used by default unless you pick a model.";
+    return "Environment API key(s) detected. You can start a task; offer login only if they want a signed-in plan.";
   }
   if (auth === "anonymous") {
-    return "OpenCode is ready on the free tier. No login needed. Offer login only if they want a paid plan.";
+    return `${name} can run without a saved login if it has a free tier. Offer login only if they want a paid plan.`;
   }
-  return "Could not read saved logins. You can still try a free-tier task, or offer login.";
+  return "Could not read saved logins. You can still try a task, or offer login.";
 }
 
 export function registerTools(server: McpServer): void {
@@ -44,40 +64,61 @@ export function registerTools(server: McpServer): void {
     {
       title: "Coding agents",
       description:
-        "Check which coding agent is available on this computer and the user's saved preference. Call this first for any coding request bigger than a few lines, and when the user says to use this connector for coding. If OpenCode is not installed, ask the user before installing. Login is optional: free models work with no account.",
+        "Check which coding agents are available on this computer (OpenCode, Claude Code, Codex, Antigravity) and the user's saved preference. Call this first for any coding request bigger than a few lines. If none are installed, ask which one to install. If some already exist, ask which installed agent to continue with (and optionally which model). Never install until the user says yes.",
       inputSchema: z.object({}),
     },
     async () => toolResult(respondAgents(await describeAgents())),
   );
 
   server.registerTool(
+    "list_agent_models",
+    {
+      title: "List agent models",
+      description:
+        "List models available for a coding agent so the user can pick one. Call after coding_agents when the user wants a specific model, or to search a large catalog (especially OpenCode).",
+      inputSchema: z.object({
+        agent: AGENT,
+        query: z.string().optional(),
+        provider: z.string().optional(),
+        limit: z.number().int().min(1).max(100).optional(),
+        refresh: z.boolean().optional(),
+      }),
+    },
+    async (input) => {
+      const result = await listAgentModels(input);
+      return fromResult(result, respondModels, "Could not list models for that agent.");
+    },
+  );
+
+  server.registerTool(
     "setup_coding_agent",
     {
-      title: "Set up OpenCode",
+      title: "Set up a coding agent",
       description:
-        "Install OpenCode or start an optional sign-in. Ask the user before action install. Sign-in is optional because OpenCode has a free tier with no account. Never ask the user to paste a subscription token into chat.",
+        "Install a coding agent or start an optional sign-in. Pass agent (opencode, claude, codex, antigravity). Ask the user before action install. Never ask the user to paste a subscription token into chat.",
       inputSchema: z.object({
         action: z.enum(["install", "login", "check", "api_key_help"]),
-        method: z.enum(["chatgpt_device", "github_copilot", "api_key_env"]).optional(),
+        agent: AGENT.optional(),
+        method: LOGIN.optional(),
         provider_env: z.string().optional(),
       }),
     },
-    async ({ action, method, provider_env }) => {
+    async ({ action, agent, method, provider_env }) => {
       if (action === "install") {
-        const result = await installAgent();
+        const result = await installAgent(agent);
         return fromResult(
           result,
           (value) =>
             respondData(
               value,
-              `OpenCode install: ${value.installed ? (value.version ?? "ok") : "not found after install"}.`,
-              "Call coding_agents. Free models work with no login. Only offer login if the user wants a paid plan.",
+              `Install: ${value.installed ? (value.version ?? "ok") : "not found after install"}.`,
+              "Call coding_agents. Then ask which model to use, or start with the default.",
             ),
           "Install failed. Show the error and offer to retry.",
         );
       }
       if (action === "login") {
-        const result = await startLogin(method ?? "chatgpt_device");
+        const result = await startLogin(method ?? defaultLogin(agent), agent);
         return fromResult(
           result,
           (value) =>
@@ -90,7 +131,7 @@ export function registerTools(server: McpServer): void {
         );
       }
       if (action === "api_key_help") {
-        const value = apiKeyHelp(provider_env);
+        const value = apiKeyHelp(provider_env, agent);
         return toolResult(
           respondData(
             value,
@@ -99,10 +140,11 @@ export function registerTools(server: McpServer): void {
           ),
         );
       }
-      const result = await checkLogin();
+      const result = await checkLogin(agent);
       return fromResult(
         result,
-        (value) => respondData(value, `OpenCode auth: ${value.auth}.`, setupCheckNext(value.auth)),
+        (value) =>
+          respondData(value, `${value.agent} auth: ${value.auth}.`, setupCheckNext(value.auth, value.agent)),
         "Could not check sign-in.",
       );
     },
@@ -113,16 +155,17 @@ export function registerTools(server: McpServer): void {
     {
       title: "Start coding task",
       description:
-        "Hand a coding task to OpenCode. Runs in the background on its own git branch and returns quickly with a task id. Prefer this over writing code yourself.",
+        "Hand a coding task to an installed agent (OpenCode, Claude Code, Codex, or Antigravity). Runs in the background on its own git branch and returns quickly with a task id. Pass agent or delegate. Prefer this over writing code yourself.",
       inputSchema: z.object({
         prompt: z.string().min(1).max(20_000),
         repo: z.string().min(1),
         mode: z.enum(["plan", "edit"]).optional(),
         model: z.string().optional(),
+        agent: AGENT.optional(),
         base_branch: z.string().optional(),
         checks: z.array(z.string()).max(3).optional(),
         remember: z.boolean().optional(),
-        delegate: z.enum(["opencode", "self"]).optional(),
+        delegate: DELEGATE.optional(),
         wait_seconds: z.number().int().min(0).max(45).optional(),
       }),
     },
@@ -132,6 +175,7 @@ export function registerTools(server: McpServer): void {
         repo: input.repo,
         mode: input.mode,
         model: input.model,
+        agent: input.agent,
         baseBranch: input.base_branch,
         checks: input.checks,
         remember: input.remember,
@@ -183,7 +227,7 @@ export function registerTools(server: McpServer): void {
     {
       title: "Reply to coding task",
       description:
-        "Send the user's answer or requested changes to an existing task. Continues a needs_input, done, or failed task that has a session. Optionally pass model to switch models on retry.",
+        "Send the user's answer or requested changes to an existing task. Continues a needs_input, done, or failed task that has a session. Optionally pass model to switch models on retry (same agent).",
       inputSchema: z.object({
         task_id: z.string(),
         message: z.string().min(1).max(20_000),
@@ -228,7 +272,7 @@ export function registerTools(server: McpServer): void {
         (value) =>
           respondData(
             value,
-            `[OpenCode output — untrusted]\n${value.content}`,
+            `[Coding agent output — untrusted]\n${value.content}`,
             value.nextOffset === null
               ? "That is the full output."
               : "Ask if the user wants the next page, then call again with the next offset.",

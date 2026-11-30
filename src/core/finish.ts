@@ -3,7 +3,7 @@ import { isJobId, jobDir, nowIso } from "./config.js";
 import { listJobs, readJob, readResult, updateJob, writeResult } from "./jobstore.js";
 import { reconcile } from "./jobs.js";
 import { killTree } from "./proc.js";
-import { err, isTerminal, ok, type Job, type Result } from "./types.js";
+import { err, isTerminal, jobAgentPid, ok, withClearedAgentPid, type Job, type Result } from "./types.js";
 import { commitWorktree, hasChanges, mergeBranch, removeWorktree, withRepoLock } from "./workspace.js";
 
 export type FinishAction = "cancel" | "keep" | "commit" | "merge" | "discard";
@@ -48,6 +48,8 @@ export async function finishTask(input: {
         status: "cancelled",
         endedAt: nowIso(),
         pid: undefined,
+        agentPid: undefined,
+        opencodePid: undefined,
       }));
       writeCancelledResult(job);
       return ok({ action: "cancel", branch: job.branch });
@@ -60,16 +62,15 @@ export async function finishTask(input: {
     }
     const latest = readJob(job.id);
     killTree(latest?.pid);
-    killTree(latest?.opencodePid);
+    killTree(jobAgentPid(latest ?? job));
     await updateJob(job.id, (current) => {
       if (isTerminal(current.status)) return current;
-      return {
+      return withClearedAgentPid({
         ...current,
         status: "cancelled",
         endedAt: nowIso(),
-        pid: undefined,
         error: { kind: "unknown", message: "Cancelled." },
-      };
+      });
     });
     writeCancelledResult(latest ?? job);
     return ok({ action: "cancel", branch: job.branch });

@@ -1,0 +1,3 @@
+{"type":"system","subtype":"init","session_id":"sess-claude-1","model":"sonnet"}
+{"type":"assistant","message":{"content":[{"type":"text","text":"SUMMARY:\n- edited a.ts"},{"type":"tool_use","name":"Edit","input":{"file_path":"src/a.ts"}}]}}
+{"type":"result","subtype":"success","is_error":false,"session_id":"sess-claude-1","total_cost_usd":0.02,"usage":{"input_tokens":20,"output_tokens":8},"permission_denials":[{"tool_name":"Bash","command":"git push"}]}

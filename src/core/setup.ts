@@ -1,21 +1,33 @@
 import spawn from "cross-spawn";
 import fs from "node:fs";
 import path from "node:path";
+import { getAdapter } from "../adapters/registry.js";
 import type { LoginMethod } from "../adapters/types.js";
-import { openCodeAdapter } from "../adapters/opencode.js";
 import { codehandHome, newJobId, secretsPath } from "./config.js";
 import { runCaptured } from "./proc.js";
 import { buildChildEnv } from "./secrets.js";
-import { type AuthState, err, ok, type Result } from "./types.js";
+import { type AgentId, type AuthState, err, isAgentId, ok, type Result } from "./types.js";
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-export async function installAgent(): Promise<
-  Result<{ installed: boolean; version?: string; pending?: boolean }>
-> {
-  const command = openCodeAdapter.installCommand();
+function adapterFor(agent?: string): Result<ReturnType<typeof getAdapter>> {
+  if (!agent) return ok(getAdapter("opencode"));
+  if (!isAgentId(agent)) return err("bad_input", "Agent must be opencode, claude, codex, or antigravity.");
+  return ok(getAdapter(agent));
+}
+
+export async function installAgent(
+  agent?: string,
+): Promise<Result<{ installed: boolean; version?: string; pending?: boolean; hint?: string }>> {
+  const resolved = adapterFor(agent);
+  if (!resolved.ok) return resolved;
+  const adapter = resolved.value;
+  const command = adapter.installCommand();
+  if (!command) {
+    return err("bad_input", adapter.installHint());
+  }
   const cmd = process.env.CODEHAND_INSTALL_BIN || command.cmd;
   const prefix = (process.env.CODEHAND_INSTALL_PRE_ARGS ?? "").split("|").filter(Boolean);
   const result = await runCaptured(cmd, [...prefix, ...command.args], { timeoutMs: 45_000 });
@@ -25,16 +37,23 @@ export async function installAgent(): Promise<
   if (result.code !== 0) {
     return err("unknown", (result.stderr || result.stdout || "Install failed.").trim().slice(0, 500));
   }
-  const { clearAdapterCache } = await import("../adapters/opencode.js");
-  clearAdapterCache();
-  const detected = await openCodeAdapter.detect();
-  return ok({ installed: detected.installed, version: detected.version });
+  adapter.clearCache();
+  const detected = await adapter.detect();
+  return ok({
+    installed: detected.installed,
+    version: detected.version,
+    hint: adapter.installHint(),
+  });
 }
 
 export async function startLogin(
   method: LoginMethod,
+  agent?: string,
 ): Promise<Result<{ url: string; code: string; loginId: string; detail?: string }>> {
-  const command = openCodeAdapter.loginCommand(method);
+  const resolved = adapterFor(agent);
+  if (!resolved.ok) return resolved;
+  const adapter = resolved.value;
+  const command = adapter.loginCommand(method);
   if (!command) {
     return err("bad_input", "API key sign-in does not use a browser flow. Use api_key_help.");
   }
@@ -71,13 +90,16 @@ export async function startLogin(
   if (spawnState.error && !url && !code) {
     const errno = (spawnState.error as NodeJS.ErrnoException).code;
     if (errno === "ENOENT") {
-      return err("not_installed", "OpenCode could not be started. Is it installed and on PATH?");
+      return err(
+        "not_installed",
+        `${adapter.displayName} could not be started. Is it installed and on PATH?`,
+      );
     }
-    return err("crashed", `Failed to start OpenCode login (${spawnState.error.message}).`);
+    return err("crashed", `Failed to start ${adapter.displayName} login (${spawnState.error.message}).`);
   }
   fs.writeFileSync(
     path.join(dir, `${loginId}.json`),
-    JSON.stringify({ pid: child.pid, method, url, code }, null, 2),
+    JSON.stringify({ pid: child.pid, method, agent: adapter.id, url, code }, null, 2),
   );
   if (!url && !code) {
     const tail = fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").trim().slice(-500) : "";
@@ -91,8 +113,9 @@ export async function startLogin(
   });
 }
 
-export async function checkLogin(): Promise<
+export async function checkLogin(agent?: string): Promise<
   Result<{
+    agent: AgentId;
     auth: AuthState;
     providers: string[];
     signedInProviders: string[];
@@ -100,10 +123,13 @@ export async function checkLogin(): Promise<
     detail?: string;
   }>
 > {
-  const { clearAdapterCache } = await import("../adapters/opencode.js");
-  clearAdapterCache();
-  const auth = await openCodeAdapter.authStatus();
+  const resolved = adapterFor(agent);
+  if (!resolved.ok) return resolved;
+  const adapter = resolved.value;
+  adapter.clearCache();
+  const auth = await adapter.authStatus();
   return ok({
+    agent: adapter.id,
     auth: auth.state,
     providers: auth.providers,
     signedInProviders: auth.signedInProviders,
@@ -112,9 +138,16 @@ export async function checkLogin(): Promise<
   });
 }
 
-export function apiKeyHelp(providerEnv?: string): { envName: string; secretsPath: string } {
+export function apiKeyHelp(
+  providerEnv?: string,
+  agent?: string,
+): { envName: string; secretsPath: string; agent?: AgentId } {
+  const resolved = adapterFor(agent);
+  const adapter = resolved.ok ? resolved.value : undefined;
+  const fromMethod = adapter?.loginMethods().find((method) => method.kind === "api_key")?.envName;
   return {
-    envName: providerEnv?.trim() || "ANTHROPIC_API_KEY",
+    envName: providerEnv?.trim() || fromMethod || "ANTHROPIC_API_KEY",
     secretsPath: secretsPath(),
+    ...(adapter ? { agent: adapter.id } : {}),
   };
 }

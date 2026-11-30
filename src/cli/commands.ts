@@ -1,6 +1,6 @@
 import { Command } from "commander";
 import type { LoginMethod } from "../adapters/types.js";
-import { describeAgents } from "../core/agents.js";
+import { describeAgents, listAgentModels } from "../core/agents.js";
 import { finishTask, gc, type FinishAction } from "../core/finish.js";
 import { checkTask, getOutput, replyTask, startTask } from "../core/jobs.js";
 import {
@@ -8,6 +8,7 @@ import {
   respondData,
   respondError,
   respondList,
+  respondModels,
   respondTask,
   type Rendered,
 } from "../core/respond.js";
@@ -29,22 +30,28 @@ function emitResult<T>(
   emit(result.ok ? render(result.value) : respondError(result.error, next), json);
 }
 
-function setupCheckNext(auth: string): string {
-  if (auth === "ready") return "OpenCode is signed in and ready.";
+function setupCheckNext(auth: string, name: string): string {
+  if (auth === "ready") return `${name} is signed in and ready.`;
   if (auth === "env_only") {
-    return "Environment API key(s) detected, but OpenCode is not signed in. Free models are used by default unless you pick a model.";
+    return "Environment API key(s) detected. You can start a task; offer login only if they want a signed-in plan.";
   }
-  if (auth === "anonymous") return "Ready on the free tier. Login is optional.";
-  if (auth === "unknown")
-    return "Could not read saved logins. You can still try a free-tier task, or offer login.";
+  if (auth === "anonymous") return "Ready without a saved login. Login is optional if a free tier exists.";
+  if (auth === "unknown") return "Could not read saved logins. You can still try a task, or offer login.";
   return "Continue when you want to start a task.";
+}
+
+function defaultLogin(agent?: string): LoginMethod {
+  if (agent === "claude") return "claude_oauth";
+  if (agent === "codex") return "codex_device";
+  if (agent === "antigravity") return "antigravity_login";
+  return "chatgpt_device";
 }
 
 export async function runCli(argv = process.argv): Promise<void> {
   const program = new Command();
   program
     .name("codehand")
-    .description("Hand coding tasks to OpenCode on this computer.")
+    .description("Hand coding tasks to OpenCode, Claude Code, Codex, or Antigravity on this computer.")
     .showHelpAfterError();
 
   program
@@ -55,60 +62,108 @@ export async function runCli(argv = process.argv): Promise<void> {
     });
 
   program
+    .command("models")
+    .argument("<agent>", "opencode, claude, codex, or antigravity")
+    .option("--query <query>")
+    .option("--provider <provider>")
+    .option("--limit <n>", "30")
+    .option("--refresh")
+    .option("--json")
+    .action(
+      async (
+        agent: string,
+        opts: { query?: string; provider?: string; limit?: string; refresh?: boolean; json?: boolean },
+      ) => {
+        if (agent !== "opencode" && agent !== "claude" && agent !== "codex" && agent !== "antigravity") {
+          emit(
+            respondError(
+              { kind: "bad_input", message: "Agent must be opencode, claude, codex, or antigravity." },
+              "Pass a supported agent id.",
+            ),
+            Boolean(opts.json),
+          );
+          return;
+        }
+        emitResult(
+          await listAgentModels({
+            agent,
+            query: opts.query,
+            provider: opts.provider,
+            limit: opts.limit !== undefined ? Number(opts.limit) : undefined,
+            refresh: Boolean(opts.refresh),
+          }),
+          Boolean(opts.json),
+          respondModels,
+          "Could not list models.",
+        );
+      },
+    );
+
+  program
     .command("setup")
     .argument("<action>", "install, login, check, or api-key-help")
-    .option("--method <method>", "chatgpt_device, github_copilot, or api_key_env")
-    .option("--provider <name>", "environment variable for an API key", "ANTHROPIC_API_KEY")
+    .option("--agent <agent>", "opencode, claude, codex, or antigravity", "opencode")
+    .option(
+      "--method <method>",
+      "chatgpt_device, github_copilot, claude_oauth, codex_device, antigravity_login, or api_key_env",
+    )
+    .option("--provider <name>", "environment variable for an API key")
     .option("--json")
-    .action(async (action: string, opts: { method?: string; provider?: string; json?: boolean }) => {
-      const json = Boolean(opts.json);
-      if (action === "install") {
-        emitResult(
-          await installAgent(),
-          json,
-          (value) =>
+    .action(
+      async (
+        action: string,
+        opts: { agent?: string; method?: string; provider?: string; json?: boolean },
+      ) => {
+        const json = Boolean(opts.json);
+        const agent = opts.agent;
+        if (action === "install") {
+          emitResult(
+            await installAgent(agent),
+            json,
+            (value) =>
+              respondData(
+                value,
+                `Installed: ${value.installed}`,
+                "Call codehand agents. Then pick a model or start a task.",
+              ),
+            "Install failed.",
+          );
+          return;
+        }
+        if (action === "login") {
+          emitResult(
+            await startLogin((opts.method as LoginMethod | undefined) ?? defaultLogin(agent), agent),
+            json,
+            (value) =>
+              respondData(
+                value,
+                `Open ${value.url} and enter ${value.code}.`,
+                "Check again after the user approves.",
+              ),
+            "Sign-in failed.",
+          );
+          return;
+        }
+        if (action === "api-key-help" || action === "api_key_help") {
+          const value = apiKeyHelp(opts.provider, agent);
+          emit(
             respondData(
               value,
-              `Installed: ${value.installed}`,
-              "Free models work with no login. Offer login only if they want a paid plan.",
+              `Write ${value.envName}=... to ${value.secretsPath}`,
+              "Then run codehand setup check.",
             ),
-          "Install failed.",
-        );
-        return;
-      }
-      if (action === "login") {
+            json,
+          );
+          return;
+        }
         emitResult(
-          await startLogin((opts.method as LoginMethod | undefined) ?? "chatgpt_device"),
+          await checkLogin(agent),
           json,
-          (value) =>
-            respondData(
-              value,
-              `Open ${value.url} and enter ${value.code}.`,
-              "Check again after the user approves.",
-            ),
-          "Sign-in failed.",
+          (value) => respondData(value, `Auth: ${value.auth}`, setupCheckNext(value.auth, value.agent)),
+          "Could not check auth.",
         );
-        return;
-      }
-      if (action === "api-key-help" || action === "api_key_help") {
-        const value = apiKeyHelp(opts.provider);
-        emit(
-          respondData(
-            value,
-            `Write ${value.envName}=... to ${value.secretsPath}`,
-            "Then run codehand setup check.",
-          ),
-          json,
-        );
-        return;
-      }
-      emitResult(
-        await checkLogin(),
-        json,
-        (value) => respondData(value, `Auth: ${value.auth}`, setupCheckNext(value.auth)),
-        "Could not check auth.",
-      );
-    });
+      },
+    );
 
   program
     .command("start")
@@ -116,6 +171,7 @@ export async function runCli(argv = process.argv): Promise<void> {
     .requiredOption("--prompt <prompt>")
     .option("--mode <mode>", "plan or edit", "edit")
     .option("--model <model>")
+    .option("--agent <agent>", "opencode, claude, codex, or antigravity")
     .option("--base-branch <branch>")
     .option(
       "--check <cmd>",
@@ -124,7 +180,7 @@ export async function runCli(argv = process.argv): Promise<void> {
       [] as string[],
     )
     .option("--remember")
-    .option("--delegate <delegate>", "opencode or self")
+    .option("--delegate <delegate>", "opencode, claude, codex, antigravity, or self")
     .option("--wait <seconds>", "20")
     .option("--json")
     .action(async (opts) => {
@@ -133,6 +189,7 @@ export async function runCli(argv = process.argv): Promise<void> {
         repo: opts.repo,
         mode: opts.mode === "plan" ? "plan" : "edit",
         model: opts.model,
+        agent: opts.agent,
         baseBranch: opts.baseBranch,
         checks: opts.check,
         remember: Boolean(opts.remember),
