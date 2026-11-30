@@ -18,6 +18,20 @@ export type ErrorKind =
 
 export type AuthState = "ready" | "env_only" | "anonymous" | "unknown";
 
+export type AgentId = "opencode" | "claude" | "codex" | "antigravity";
+
+export type DelegateTarget = AgentId | "self";
+
+export const AGENT_IDS: readonly AgentId[] = ["opencode", "claude", "codex", "antigravity"];
+
+export function isAgentId(value: string): value is AgentId {
+  return (AGENT_IDS as readonly string[]).includes(value);
+}
+
+export function isDelegateTarget(value: string): value is DelegateTarget {
+  return value === "self" || isAgentId(value);
+}
+
 export type WorktreeState = "uncommitted" | "committed" | "clean";
 
 export interface CodehandError {
@@ -28,8 +42,9 @@ export interface CodehandError {
 export type Result<T> = { ok: true; value: T } | { ok: false; error: CodehandError };
 
 export interface Preference {
-  delegate: "opencode" | "self";
+  delegate: DelegateTarget;
   model?: string;
+  modelsByAgent?: Partial<Record<AgentId, string>>;
   savedAt: string;
 }
 
@@ -47,7 +62,7 @@ export interface ConfigFile {
 
 export interface Job {
   id: string;
-  agent: "opencode";
+  agent: AgentId;
   mode: Mode;
   model?: string;
   promptPreview: string;
@@ -59,6 +74,9 @@ export interface Job {
   status: JobStatus;
   turn: number;
   pid?: number;
+  /** Child CLI pid. Prefer this; older jobs only have `opencodePid`. */
+  agentPid?: number;
+  /** @deprecated Use `agentPid`. Kept so existing job files and tests still work. */
   opencodePid?: number;
   heartbeatAt?: string;
   cancelRequested?: boolean;
@@ -149,4 +167,13 @@ const transitions: Record<JobStatus, JobStatus[]> = {
 
 export function canTransition(from: JobStatus, to: JobStatus): boolean {
   return transitions[from].includes(to);
+}
+
+/** Child CLI pid, including jobs written before `agentPid` existed. */
+export function jobAgentPid(job: Pick<Job, "agentPid" | "opencodePid">): number | undefined {
+  return job.agentPid ?? job.opencodePid;
+}
+
+export function withClearedAgentPid<T extends Pick<Job, "pid" | "agentPid" | "opencodePid">>(job: T): T {
+  return { ...job, pid: undefined, agentPid: undefined, opencodePid: undefined };
 }

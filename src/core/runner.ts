@@ -1,6 +1,6 @@
 import spawn from "cross-spawn";
 import path from "node:path";
-import { clearAdapterCache, openCodeAdapter } from "../adapters/opencode.js";
+import { getAdapter } from "../adapters/registry.js";
 import {
   clearFreeQuotaExhausted,
   clearUnavailableModel,
@@ -35,6 +35,7 @@ import type {
   TaskResult,
   WorktreeState,
 } from "./types.js";
+import { isAgentId, withClearedAgentPid } from "./types.js";
 import { computeDiff, hasChanges } from "./workspace.js";
 
 function sleep(ms: number): Promise<void> {
@@ -73,14 +74,12 @@ export async function runTurn(jobId: string, turn: number): Promise<number> {
     log("error", `runner ${jobId} crashed: ${message}`);
     await updateJob(jobId, (current) => {
       if (current.status !== "running" && current.status !== "queued") return current;
-      return {
+      return withClearedAgentPid({
         ...current,
         status: "failed",
         endedAt: nowIso(),
-        pid: undefined,
-        opencodePid: undefined,
         error: { kind: "crashed", message: message.slice(0, 500) },
-      };
+      });
     }).catch(() => undefined);
     return 1;
   } finally {
@@ -94,12 +93,13 @@ export async function runTurn(jobId: string, turn: number): Promise<number> {
 async function executeTurn(jobId: string, turn: number): Promise<void> {
   let job = readJob(jobId);
   if (!job || (job.status !== "running" && job.status !== "queued")) return;
+  const adapter = getAdapter(isAgentId(job.agent) ? job.agent : "opencode");
   const userText = readUserPrompt(jobId, turn);
-  const fullPrompt = `${openCodeAdapter.preamble(job.workdir, job.branch)}${userText}`;
+  const fullPrompt = `${adapter.preamble(job.workdir, job.branch)}${userText}`;
   const file = promptPath(jobId, turn);
   atomicWriteText(file, fullPrompt);
 
-  const detected = await openCodeAdapter.detect();
+  const detected = await adapter.detect();
   job = await updateJob(jobId, (current) => ({
     ...current,
     status: current.status === "queued" ? "running" : current.status,
@@ -115,7 +115,7 @@ async function executeTurn(jobId: string, turn: number): Promise<void> {
   const beforeDiff = await computeDiff(job.workdir, job.repo.baseCommit).catch(() => null);
   const beforePatch = beforeDiff?.ok ? beforeDiff.value.patch : "";
 
-  const built = openCodeAdapter.buildRun({
+  const built = adapter.buildRun({
     message: fullPrompt,
     cwd: job.workdir,
     mode: job.mode,
@@ -128,9 +128,16 @@ async function executeTurn(jobId: string, turn: number): Promise<void> {
     env: buildChildEnv(built.env),
     detached: process.platform !== "win32",
     windowsHide: true,
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: [built.stdin !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
   });
-  await updateJob(jobId, (current) => ({ ...current, opencodePid: child.pid })).catch(() => undefined);
+  if (built.stdin !== undefined) {
+    child.stdin?.end(built.stdin);
+  }
+  await updateJob(jobId, (current) => ({
+    ...current,
+    agentPid: child.pid,
+    opencodePid: child.pid,
+  })).catch(() => undefined);
 
   const limits = runtimeLimits();
   let lastOutput = Date.now();
@@ -148,7 +155,7 @@ async function executeTurn(jobId: string, turn: number): Promise<void> {
     const redacted = redact(line);
     appendLine(logFile(jobId, turn, channel), redacted);
     if (channel === "stderr") stderrTail = `${stderrTail}\n${redacted}`.slice(-4000);
-    for (const event of openCodeAdapter.parseLine(redacted)) {
+    for (const event of adapter.parseLine(redacted, channel)) {
       if (event.t === "session") {
         if (appendedSession) continue;
         appendedSession = true;
@@ -251,26 +258,26 @@ async function executeTurn(jobId: string, turn: number): Promise<void> {
   } else if (stop === "idle_timeout") {
     status = "failed";
     errorKind = "idle_timeout";
-    errorMessage = "OpenCode produced no output before the idle limit.";
+    errorMessage = `${adapter.displayName} produced no output before the idle limit.`;
   } else if (stop === "timeout") {
     status = "failed";
     errorKind = "timeout";
-    errorMessage = "OpenCode hit the total time limit.";
+    errorMessage = `${adapter.displayName} hit the total time limit.`;
   } else if (!stop && (exitCode !== 0 || unresolvedError || spawnErrorCode || exitSignal)) {
-    const failure = openCodeAdapter.classifyFailure({
+    const failure = adapter.classifyFailure({
       exitCode,
       signal: exitSignal,
       spawnErrorCode,
       stderrTail,
       errorEvents,
     });
-    if (failure.kind === "quota" && openCodeAdapter.isFreeModel?.(job.model)) {
-      recordFreeQuotaExhausted("opencode", failure.message);
-      clearAdapterCache();
+    if (failure.kind === "quota" && adapter.isFreeModel?.(job.model)) {
+      recordFreeQuotaExhausted(job.agent, failure.message);
+      adapter.clearCache();
     }
     if (failure.kind === "model_unavailable" && job.model) {
-      recordUnavailableModel("opencode", job.model, failure.message);
-      clearAdapterCache();
+      recordUnavailableModel(job.agent, job.model, failure.message);
+      adapter.clearCache();
     }
     if (failure.isProviderError && turnEditedFiles) {
       status = "done";
@@ -283,8 +290,8 @@ async function executeTurn(jobId: string, turn: number): Promise<void> {
   }
 
   if (status === "done" && !warning) {
-    if (openCodeAdapter.isFreeModel?.(job.model)) clearFreeQuotaExhausted("opencode");
-    if (job.model) clearUnavailableModel("opencode", job.model);
+    if (adapter.isFreeModel?.(job.model)) clearFreeQuotaExhausted(job.agent);
+    if (job.model) clearUnavailableModel(job.agent, job.model);
   }
 
   const checks = status === "done" ? await runChecks(job.checks, job.workdir) : undefined;
@@ -311,17 +318,15 @@ async function executeTurn(jobId: string, turn: number): Promise<void> {
   await updateJob(jobId, (latest) => {
     if (latest.status !== "running" && latest.status !== "queued") return latest;
     const finalStatus = result.status;
-    return {
+    return withClearedAgentPid({
       ...latest,
       status: finalStatus,
       endedAt,
-      pid: undefined,
-      opencodePid: undefined,
       error:
         finalStatus === "failed"
           ? { kind: errorKind ?? "unknown", message: errorMessage || result.summary }
           : undefined,
-    };
+    });
   });
 }
 

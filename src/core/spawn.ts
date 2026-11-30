@@ -38,6 +38,7 @@ export function spawnDetachedRunner(jobId: string, turn: number): number | undef
         status: "failed",
         endedAt: nowIso(),
         pid: undefined,
+        agentPid: undefined,
         opencodePid: undefined,
         error: { kind, message: message.slice(0, 500) },
       };

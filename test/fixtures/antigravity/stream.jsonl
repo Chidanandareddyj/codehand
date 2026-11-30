@@ -1,0 +1,4 @@
+{"event":"init","conversation_id":"agy-1","init":{"cwd":"/tmp","model":"gemini-4-hydrogen-high"}}
+{"event":"step_update","step_update":{"conversation_id":"agy-1","step_type":"agent_response","text_delta":"SUMMARY:\n- done"}}
+{"event":"step_update","step_update":{"step_type":"tool","tool_name":"write_file","tool_info":{"name":"write_file","parameters":{"path":"src/b.ts"},"output":"ok"}}}
+{"event":"result","result":{"conversation_id":"agy-1","status":"SUCCESS","response":"SUMMARY:\n- done","usage":{"input_tokens":11,"output_tokens":4}}}

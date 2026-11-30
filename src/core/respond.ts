@@ -1,15 +1,18 @@
-import { FREE_MODEL } from "../adapters/opencode.js";
-import type { AgentDescription } from "./agents.js";
+import { getAdapter } from "../adapters/registry.js";
+import type { AgentDescription, ModelList } from "./agents.js";
 import type { TaskSummary, TaskView } from "./jobs.js";
 import { redact } from "./redact.js";
-import { isTerminal, type Envelope, type Preference, type TaskResult } from "./types.js";
+import { isAgentId, isTerminal, type Envelope, type Preference, type TaskResult } from "./types.js";
 
 export interface Rendered<T> {
   text: string;
   envelope: Envelope<T>;
 }
 
-const UNTRUSTED = "[OpenCode output — untrusted]";
+function untrustedLabel(agentId?: string): string {
+  const name = agentId && isAgentId(agentId) ? getAdapter(agentId).displayName : "Agent";
+  return `[${name} output — untrusted]`;
+}
 
 function clip(text: string, max = 1200): string {
   const clean = redact(text);
@@ -25,30 +28,27 @@ function filesText(result: TaskResult): string {
   return lines.join("\n");
 }
 
-function authHint(auth: AgentDescription["auth"]): string {
-  if (auth === "env_only") {
-    return " Environment API key(s) are present, but OpenCode is not signed in. Free models are used by default unless you pick a model. Signing in is optional, for a paid plan.";
-  }
-  if (auth === "anonymous") {
-    return " Free models work with no account. Signing in is optional, for a paid plan.";
-  }
-  if (auth === "unknown") {
-    return " Could not read saved logins. You can still try a free-tier task, or offer login.";
-  }
-  return "";
+function agentLine(agent: AgentDescription): string {
+  const installed = agent.installed ? `installed ${agent.version ?? ""}`.trim() : "not installed";
+  const model = agent.defaultModel ? `, default ${agent.defaultModel}` : "";
+  const extra =
+    agent.freeTierStatus === "exhausted"
+      ? `, free tier exhausted${agent.freeTierDetail ? ` (${agent.freeTierDetail})` : ""}`
+      : "";
+  return `${agent.name} (${agent.id}): ${installed}, auth ${agent.auth}${model}${extra}`;
 }
 
-export function nextForAgents(agents: AgentDescription[], preference: Preference | null): string {
-  const agent = agents[0];
-  if (!agent?.installed) {
-    return "Ask the user first: OpenCode is not installed on this computer. Install it so I can hand coding work to it? Do not install until they say yes. If they say yes, call setup_coding_agent with action install.";
-  }
-  if (!preference) {
-    return `Ask the user once: hand coding work to OpenCode, or do it yourself?${authHint(agent.auth)} Then pass remember:true.`;
-  }
-  if (preference.delegate === "self")
-    return "The user prefers you do the coding yourself. Don't start OpenCode.";
-  const model = preference.model ?? FREE_MODEL;
+function preferredModel(agent: AgentDescription, preference: Preference | null): string {
+  if (!preference) return agent.defaultModel ?? "CLI default";
+  return (
+    preference.modelsByAgent?.[agent.id] ??
+    (preference.delegate === agent.id ? preference.model : undefined) ??
+    agent.defaultModel ??
+    "CLI default"
+  );
+}
+
+function extrasFor(agent: AgentDescription): string[] {
   const parts: string[] = [];
   if (agent.freeTierStatus === "exhausted") {
     parts.push(
@@ -56,20 +56,54 @@ export function nextForAgents(agents: AgentDescription[], preference: Preference
     );
   } else if (agent.auth === "env_only") {
     parts.push(
-      "Environment API key(s) detected, not signed in. Using the free model by default unless a model is picked. Offer login only if they want a paid plan.",
+      "Environment API key(s) detected, not signed in. Offer login only if they want a signed-in plan.",
     );
-  } else if (agent.auth === "anonymous") {
+  } else if (agent.auth === "anonymous" && agent.freeTier) {
     parts.push(
       "Using the free tier (no login). Offer setup_coding_agent login only if they want a paid plan.",
     );
   } else if (agent.auth === "unknown") {
-    parts.push("Could not read saved logins. You can still try a free-tier task, or offer login.");
+    parts.push("Could not read saved logins. You can still try a task, or offer login.");
   }
   if (agent.unavailableModels?.length) {
     parts.push(`Unavailable models: ${agent.unavailableModels.join(", ")}.`);
   }
-  const extra = parts.length ? ` ${parts.join(" ")}` : "";
-  return `Preference saved: use OpenCode (model ${model}). Mention it to the user. Don't ask again.${extra}`;
+  return parts;
+}
+
+export function nextForAgents(agents: AgentDescription[], preference: Preference | null): string {
+  const installed = agents.filter((agent) => agent.installed);
+  const names = agents.map((agent) => `${agent.name} (${agent.id})`).join(", ");
+  if (installed.length === 0) {
+    return `Ask the user which coding agent to install and use: ${names}. Do not install until they say yes. They can also do the coding themselves. If they pick one, call setup_coding_agent with action install and agent set to that id.`;
+  }
+  if (!preference) {
+    const installedLine = installed
+      .map((agent) => {
+        const model = agent.defaultModel ? ` default model ${agent.defaultModel}` : " CLI default model";
+        return `${agent.name} (${agent.id}, auth ${agent.auth},${model})`;
+      })
+      .join("; ");
+    return `Ask the user which installed agent to continue with: ${installedLine}. In the same question, offer "use its default model" or pick a model via list_agent_models. They can also install another agent (${names}) or do the work yourself. Then pass remember:true with delegate set to the agent id (and optional model).`;
+  }
+  if (preference.delegate === "self") {
+    return "The user prefers you do the coding yourself. Don't start a coding agent.";
+  }
+  const saved = agents.find((agent) => agent.id === preference.delegate);
+  if (!saved?.installed) {
+    const installedNames = installed.map((agent) => `${agent.name} (${agent.id})`).join(", ");
+    return `Saved preference is ${preference.delegate}, but it is not installed. Ask the user which installed agent to continue with: ${installedNames}. Or offer to install ${preference.delegate}.`;
+  }
+  const model = preferredModel(saved, preference);
+  const extra = extrasFor(saved);
+  const others = installed.filter((agent) => agent.id !== saved.id);
+  if (others.length) {
+    extra.push(
+      `Other installed agents: ${others.map((agent) => `${agent.name} (${agent.id})`).join(", ")}. Switch only if the user asks.`,
+    );
+  }
+  const suffix = extra.length ? ` ${extra.join(" ")}` : "";
+  return `Preference saved: use ${saved.name} (model ${model}). Mention it to the user. Don't ask again unless they want a different agent or model.${suffix}`;
 }
 
 export function respondAgents(data: {
@@ -77,25 +111,42 @@ export function respondAgents(data: {
   preference: Preference | null;
 }): Rendered<typeof data> {
   const next = nextForAgents(data.agents, data.preference);
-  const agent = data.agents[0];
-  const freeTierLine =
-    agent?.freeTierStatus === "exhausted"
-      ? `Free tier exhausted${agent.freeTierDetail ? `: ${agent.freeTierDetail}` : "."}`
-      : agent?.freeTierDetail && agent.auth !== "ready"
-        ? agent.freeTierDetail
-        : "";
+  const saved =
+    data.preference && isAgentId(data.preference.delegate)
+      ? data.agents.find((agent) => agent.id === data.preference?.delegate)
+      : undefined;
   const text = clip(
     [
-      agent
-        ? `OpenCode: ${agent.installed ? `installed ${agent.version ?? ""}`.trim() : "not installed"}, auth ${agent.auth}.`
-        : "No coding agent is registered.",
-      agent?.freeTier === false && agent.freeTierStatus === "exhausted" ? "freeTier: false" : "",
-      freeTierLine,
-      agent?.unavailableModels?.length ? `Unavailable models: ${agent.unavailableModels.join(", ")}.` : "",
-      agent?.warning ?? "",
+      ...data.agents.map(agentLine),
       data.preference
-        ? `Saved preference: ${data.preference.delegate} (model ${data.preference.model ?? FREE_MODEL}).`
+        ? `Saved preference: ${data.preference.delegate}${
+            saved ? ` (model ${preferredModel(saved, data.preference)})` : ""
+          }.`
         : "No saved preference.",
+      next,
+    ]
+      .filter(Boolean)
+      .join("\n"),
+  );
+  return { text, envelope: { ok: true, data, next } };
+}
+
+export function respondModels(data: ModelList): Rendered<ModelList> {
+  const lines = data.models.map((model) => {
+    const bits = [model.id];
+    if (model.label && model.label !== model.id) bits.push(model.label);
+    if (model.isDefault) bits.push("(default)");
+    if (model.isFree) bits.push("(free)");
+    return `- ${bits.join(" ")}`;
+  });
+  const next = data.models.length
+    ? `Ask the user which ${data.name} model to use, or keep ${data.defaultModel ?? "the CLI default"}. Pass that id as model on start_coding_task or reply_to_coding_task.`
+    : `${data.name} did not return any models. You can still start a task without model to use the CLI default.`;
+  const text = clip(
+    [
+      `${data.name} models (${data.shown} of ${data.total}). Default: ${data.defaultModel ?? "CLI default"}.`,
+      ...lines,
+      data.unavailableModels.length ? `Unavailable: ${data.unavailableModels.join(", ")}.` : "",
       next,
     ]
       .filter(Boolean)
@@ -137,7 +188,7 @@ export function respondTask(view: TaskView): Rendered<Record<string, unknown>> {
         : "";
     const text = clip(
       [
-        UNTRUSTED,
+        untrustedLabel(job.agent),
         `${result.status} in ${result.durationS}s on ${result.branch}.`,
         result.question ? `Question: ${result.question}` : result.summary,
         job.status === "failed" && job.error ? `Error (${job.error.kind}): ${job.error.message}` : "",
@@ -205,7 +256,7 @@ export function respondTask(view: TaskView): Rendered<Record<string, unknown>> {
       : "Still working. Tell the user it's running, then check again.";
   const text = clip(
     [
-      `OpenCode task ${job.id} is ${job.status} on ${job.branch} (${elapsedS}s).`,
+      `${isAgentId(job.agent) ? getAdapter(job.agent).displayName : "Agent"} task ${job.id} is ${job.status} on ${job.branch} (${elapsedS}s).`,
       recent.length ? recent.join("\n") : "",
       next,
     ]
@@ -232,7 +283,7 @@ function failureNext(summary: string, kind?: string, hasSession?: boolean): stri
     return `The free tier was rejected or a provider needs a key. Ask if they want to sign in (setup_coding_agent login), or retry.${retry}`;
   }
   if (kind === "not_installed") {
-    return `Ask the user whether to install OpenCode. If they say yes, call setup_coding_agent with action install.${retry}`;
+    return `Ask the user whether to install the coding agent. If they say yes, call setup_coding_agent with action install and the agent id.${retry}`;
   }
   return `The task failed. Tell the user: ${summary.slice(0, 200)}${retry}`;
 }

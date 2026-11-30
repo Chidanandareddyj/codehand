@@ -16,6 +16,14 @@ export function isolate(): { root: string; home: string; work: string } {
   fs.mkdirSync(work, { recursive: true });
   process.env.CODEHAND_HOME = home;
   process.env.CODEHAND_WORK = work;
+  process.env.CODEHAND_CLAUDE_BIN = "__codehand_missing_claude__";
+  process.env.CODEHAND_CODEX_BIN = "__codehand_missing_codex__";
+  process.env.CODEHAND_ANTIGRAVITY_BIN = "__codehand_missing_agy__";
+  delete process.env.CODEHAND_CLAUDE_PRE_ARGS;
+  delete process.env.CODEHAND_CODEX_PRE_ARGS;
+  delete process.env.CODEHAND_ANTIGRAVITY_PRE_ARGS;
+  delete process.env.CODEHAND_AGY_BIN;
+  delete process.env.CODEHAND_AGY_PRE_ARGS;
   return { root, home, work };
 }
 
@@ -41,7 +49,7 @@ export function stopJobs(): void {
   try {
     for (const job of listJobs()) {
       killTree(job.pid);
-      killTree(job.opencodePid);
+      killTree(job.agentPid ?? job.opencodePid);
     }
   } catch {
     /* home may already be gone */

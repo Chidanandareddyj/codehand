@@ -1,15 +1,28 @@
 import { getUnavailableModels } from "../core/agentstate.js";
 import { runCaptured } from "../core/proc.js";
-import { redact } from "../core/redact.js";
 import { buildChildEnv } from "../core/secrets.js";
-import type { ErrorKind, NormalizedEvent } from "../core/types.js";
+import type { NormalizedEvent } from "../core/types.js";
+import { resolveAgentBin } from "./resolve.js";
 import type {
   AdapterAuthStatus,
   AdapterFailure,
   AdapterFailureInput,
   AgentAdapter,
   LoginMethod,
+  ModelOption,
 } from "./types.js";
+import {
+  asRecord,
+  cacheTtl,
+  classifyStdFailure,
+  classifyTextError,
+  numberOf,
+  parseJsonObject,
+  standardPreamble,
+  textOf,
+} from "./util.js";
+
+export { classifyTextError };
 
 const PROVIDER_ENVS = [
   "ANTHROPIC_API_KEY",
@@ -30,19 +43,10 @@ interface CacheEntry<T> {
 
 let detectCache: CacheEntry<Awaited<ReturnType<AgentAdapter["detect"]>>> | null = null;
 let authCache: CacheEntry<AdapterAuthStatus> | null = null;
-let modelCache: CacheEntry<string[]> | null = null;
+let modelCache: CacheEntry<ModelOption[]> | null = null;
 
-function cacheTtl(): number {
-  if (process.env.CODEHAND_CACHE_MS !== undefined) return Number(process.env.CODEHAND_CACHE_MS) || 0;
-  return 60_000;
-}
-
-function bin(): { cmd: string; base: string[] } {
-  if (process.env.CODEHAND_OPENCODE_BIN) {
-    const pre = process.env.CODEHAND_OPENCODE_PRE_ARGS ?? "";
-    return { cmd: process.env.CODEHAND_OPENCODE_BIN, base: pre.split("|").filter(Boolean) };
-  }
-  return { cmd: "opencode", base: [] };
+function bin() {
+  return resolveAgentBin("opencode");
 }
 
 function versionWarning(version: string | undefined): string | undefined {
@@ -53,73 +57,9 @@ function versionWarning(version: string | undefined): string | undefined {
   return undefined;
 }
 
-/** Classify raw error or stderr text into a normalized ErrorKind. */
-export function classifyTextError(text: string): ErrorKind {
-  const lower = text.toLowerCase();
-  if (/provider\.free-limit|free[-_ ]limit|quota|insufficient|billing|usage limit/.test(lower)) {
-    return "quota";
-  }
-  if (
-    /model unavailable|model_unavailable|model not found|unknown model|invalid model|model is not available/.test(
-      lower,
-    )
-  ) {
-    return "model_unavailable";
-  }
-  if (/429|rate[-_ ]limit|too many requests/.test(lower)) {
-    return "rate_limit";
-  }
-  if (/401|403|unauthorized|not authenticated|no provider|missing api key|invalid api key/.test(lower)) {
-    return "auth";
-  }
-  if (/enotfound|econnreset|etimedout|network|fetch failed|econnrefused/.test(lower)) {
-    return "network";
-  }
-  if (/session not found/.test(lower)) {
-    return "bad_input";
-  }
-  return "unknown";
-}
-
 /** Classify a failed OpenCode run from error events, spawn/signal status, and stderr tail. */
 export function classifyFailure(input: AdapterFailureInput): AdapterFailure {
-  const lastError = input.errorEvents.at(-1);
-  if (lastError) {
-    const kind = lastError.kind;
-    return {
-      kind,
-      message: redact(lastError.message).trim().slice(-500) || "OpenCode error.",
-      isProviderError: kind === "quota" || kind === "rate_limit",
-    };
-  }
-  if (input.spawnErrorCode === "ENOENT") {
-    return {
-      kind: "not_installed",
-      message: "OpenCode could not be started. Is it installed and on PATH?",
-    };
-  }
-  if (input.spawnErrorCode) {
-    return {
-      kind: "crashed",
-      message: `Failed to start OpenCode (${input.spawnErrorCode}).`,
-    };
-  }
-  if (input.signal) {
-    return {
-      kind: "crashed",
-      message: `OpenCode was terminated by signal ${input.signal}.`,
-    };
-  }
-  const text = `${input.stderrTail}\nexit:${input.exitCode ?? ""}`;
-  const kind = classifyTextError(text);
-  const message =
-    redact(input.stderrTail).trim().slice(-500) ||
-    `OpenCode exited with code ${input.exitCode ?? "unknown"}.`;
-  return {
-    kind,
-    message,
-    isProviderError: kind === "quota" || kind === "rate_limit",
-  };
+  return classifyStdFailure(input, "OpenCode");
 }
 
 /** Return true if the given model (or default omitted model) is a free-tier model. */
@@ -130,15 +70,7 @@ export function isFreeModel(model?: string): boolean {
   );
 }
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" ? (value as Record<string, unknown>) : null;
-}
-
-function textOf(value: unknown): string {
-  return typeof value === "string" ? value : "";
-}
-
-export function parseLine(line: string): NormalizedEvent[] {
+export function parseLine(line: string, _stream?: "stdout" | "stderr"): NormalizedEvent[] {
   const trimmed = line.trim();
   if (!trimmed) return [];
   if (!trimmed.startsWith("{")) {
@@ -154,15 +86,8 @@ export function parseLine(line: string): NormalizedEvent[] {
     }
     return [];
   }
-  let parsed: Record<string, unknown>;
-  try {
-    const value = JSON.parse(trimmed) as unknown;
-    const record = asRecord(value);
-    if (!record) return [];
-    parsed = record;
-  } catch {
-    return [];
-  }
+  const parsed = parseJsonObject(trimmed);
+  if (!parsed) return [];
   const events: NormalizedEvent[] = [];
   const sessionId = textOf(parsed.sessionID || parsed.sessionId);
   if (sessionId) events.push({ t: "session", sessionId });
@@ -233,10 +158,6 @@ export function parseLine(line: string): NormalizedEvent[] {
   return events;
 }
 
-function numberOf(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
-}
-
 function toolSummary(input: Record<string, unknown> | null): string {
   if (!input) return "";
   const file = textOf(input.filePath ?? input.file ?? input.path);
@@ -291,6 +212,7 @@ async function opencode(
 export const openCodeAdapter: AgentAdapter = {
   id: "opencode",
   displayName: "OpenCode",
+  supportsFreeTier: true,
 
   async detect() {
     const ttl = cacheTtl();
@@ -362,15 +284,15 @@ export const openCodeAdapter: AgentAdapter = {
     return value;
   },
 
-  async listModels() {
+  async listModels(opts) {
     const ttl = cacheTtl();
     const unavailable = getUnavailableModels("opencode");
-    let rawModels: string[];
-    if (modelCache && Date.now() - modelCache.at < ttl) {
+    let rawModels: ModelOption[];
+    if (!opts?.refresh && modelCache && Date.now() - modelCache.at < ttl) {
       rawModels = modelCache.value;
     } else {
       const listed = await opencode(["models", "--standalone", "--log-level", "error"], 25_000);
-      const parsed: string[] = [];
+      const parsed: ModelOption[] = [];
       const seen = new Set<string>();
       for (const rawLine of listed.stdout.split(/\r?\n/)) {
         const trimmed = rawLine.trim();
@@ -382,16 +304,45 @@ export const openCodeAdapter: AgentAdapter = {
         if (/\b(unavailable|deprecated|disabled)\b/.test(rest)) continue;
         if (seen.has(id)) continue;
         seen.add(id);
-        parsed.push(id);
+        const provider = id.split("/")[0];
+        parsed.push({
+          id,
+          provider,
+          isFree: isFreeModel(id),
+          isDefault: id === FREE_MODEL,
+          source: "cli",
+        });
       }
       rawModels = parsed;
       modelCache = { at: Date.now(), value: rawModels };
     }
-    const filtered = rawModels.filter((model) => !(model in unavailable));
-    if (!(FREE_MODEL in unavailable) && !filtered.includes(FREE_MODEL)) {
-      filtered.unshift(FREE_MODEL);
+    const filtered = rawModels.filter((model) => !(model.id in unavailable));
+    if (!(FREE_MODEL in unavailable) && !filtered.some((model) => model.id === FREE_MODEL)) {
+      filtered.unshift({
+        id: FREE_MODEL,
+        provider: "opencode",
+        isFree: true,
+        isDefault: true,
+        source: "curated",
+      });
     }
-    return filtered.slice(0, 15);
+    return filtered;
+  },
+
+  defaultModel() {
+    return FREE_MODEL;
+  },
+
+  loginMethods() {
+    return [
+      { id: "chatgpt_device", label: "ChatGPT device code", kind: "browser" },
+      { id: "github_copilot", label: "GitHub Copilot", kind: "browser" },
+      { id: "api_key_env", label: "API key in secrets.env", kind: "api_key", envName: "ANTHROPIC_API_KEY" },
+    ];
+  },
+
+  installHint() {
+    return "Install OpenCode with npm i -g @opencode/cli";
   },
 
   installCommand() {
@@ -413,16 +364,7 @@ export const openCodeAdapter: AgentAdapter = {
   },
 
   preamble(workdir: string, branch: string) {
-    return [
-      `You are working in a git worktree at ${workdir} on branch ${branch}. Edit files only inside it.`,
-      "Leave committing to the user. When you finish, end your reply with:",
-      "SUMMARY:",
-      "- 3 to 6 short lines on what you changed and why",
-      "If you need a decision from the user before you can continue, stop and end your reply with one line:",
-      "NEEDS_INPUT: <your question>",
-      "Task:",
-      "",
-    ].join("\n");
+    return standardPreamble(workdir, branch);
   },
 
   buildRun(opts) {
@@ -454,10 +396,13 @@ export const openCodeAdapter: AgentAdapter = {
   parseLine,
   classifyFailure,
   isFreeModel,
+  clearCache() {
+    detectCache = null;
+    authCache = null;
+    modelCache = null;
+  },
 };
 
 export function clearAdapterCache(): void {
-  detectCache = null;
-  authCache = null;
-  modelCache = null;
+  openCodeAdapter.clearCache();
 }

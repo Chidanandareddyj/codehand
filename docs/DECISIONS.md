@@ -33,6 +33,16 @@ Checked against OpenCode 2.3.x and 2.4.x (verified against 2.3.2 and 2.4.1, Nov 
 - An install that exceeds 45 seconds is stopped and reported as a timeout, instead of being left running in the background.
 - Destructive finish actions (`merge`, `discard`) require `confirm: true`.
 
+## Multiple agents (v0.2)
+
+- Adapter ids: `opencode`, `claude`, `codex`, `antigravity`. Display names: OpenCode, Claude Code, Codex, Antigravity.
+- Each adapter implements `AgentAdapter` (detect, auth, listModels, buildRun, parseLine, classifyFailure). The runner looks up `getAdapter(job.agent)` and can feed stdin when `buildRun` returns `stdin`.
+- Windows binary resolution prefers env overrides (`CODEHAND_<AGENT>_BIN`), then known install paths (`%LOCALAPPDATA%\agy\bin\agy.exe`, `~/.local/bin/claude.exe`), then PATH. Tests stub Claude/Codex/Antigravity bins so real CLIs on the developer machine do not leak into isolated runs.
+- `coding_agents` lists all four. If some are already installed and no preference is saved, `next` tells the bot to ask which installed agent to continue with, and which model (or the default). `list_agent_models` searches each agent's catalog.
+- Preference stores `delegate` plus optional `modelsByAgent` so each agent remembers its own model. OpenCode still defaults to `opencode/big-pickle`. Other agents omit `--model` unless the user (or saved pref) picks one, except Claude which defaults to the `default` alias when settings.json has no model.
+- Headless permission defaults: OpenCode `--auto` (edit) / `--agent plan`; Claude `--permission-mode acceptEdits --permission-prompts none` / `plan`; Codex `--sandbox workspace-write` + `approval_policy=never` (never `--full-auto`); Antigravity `--mode accept-edits` / `plan`.
+- Antigravity install is not auto-run (no stable non-interactive installer). `setup_coding_agent install` returns the docs hint. Spawned `agy` processes set `AGY_CLI_DISABLE_AUTO_UPDATE=true`.
+
 ## Extra fields
 
 The plan's job record gained `promptPreview`, `checks`, `cancelRequested`, `opencodePid`, and `cleaned`. They are how the queue, cancel, and cleanup work without a second database. Task responses also include `task_id`.

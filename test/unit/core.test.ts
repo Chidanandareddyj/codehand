@@ -7,7 +7,9 @@ import { appendEvent, readEvents } from "../../src/core/jobstore.js";
 import { runShellCommand } from "../../src/core/proc.js";
 import { redact, redactDeep, setSecretValues } from "../../src/core/redact.js";
 import { buildResult, recentLines } from "../../src/core/summarize.js";
+import { nextForAgents } from "../../src/core/respond.js";
 import { canTransition } from "../../src/core/types.js";
+import type { AgentDescription } from "../../src/core/agents.js";
 import type { NormalizedEvent } from "../../src/core/types.js";
 import { isolate } from "../support.js";
 
@@ -234,5 +236,59 @@ describe("garbage collection", () => {
     await expect(gc(Number.NaN)).rejects.toThrow(RangeError);
     await expect(gc(0)).rejects.toThrow(RangeError);
     await expect(gc(-5)).rejects.toThrow(RangeError);
+  });
+});
+
+function agent(
+  partial: Partial<AgentDescription> & Pick<AgentDescription, "id" | "name" | "installed">,
+): AgentDescription {
+  return {
+    auth: partial.installed ? "ready" : "not_installed",
+    providers: [],
+    signedInProviders: [],
+    envProviders: [],
+    models: [],
+    modelCount: 0,
+    loginMethods: [],
+    freeTier: false,
+    freeTierStatus: partial.installed ? "available" : "not_installed",
+    ...partial,
+  };
+}
+
+describe("agent picker coaching", () => {
+  it("asks which agent to install when none are present", () => {
+    const next = nextForAgents(
+      [
+        agent({ id: "opencode", name: "OpenCode", installed: false }),
+        agent({ id: "claude", name: "Claude Code", installed: false }),
+      ],
+      null,
+    );
+    expect(next).toMatch(/which coding agent to install/i);
+    expect(next).toMatch(/Claude Code \(claude\)/);
+  });
+
+  it("asks which installed agent to continue with", () => {
+    const next = nextForAgents(
+      [
+        agent({ id: "opencode", name: "OpenCode", installed: true, defaultModel: "opencode/big-pickle" }),
+        agent({ id: "claude", name: "Claude Code", installed: true, defaultModel: "sonnet" }),
+        agent({ id: "codex", name: "Codex", installed: false }),
+      ],
+      null,
+    );
+    expect(next).toMatch(/which installed agent to continue with/i);
+    expect(next).toContain("list_agent_models");
+    expect(next).toContain("remember:true");
+  });
+
+  it("mentions the saved agent and model without re-asking", () => {
+    const next = nextForAgents(
+      [agent({ id: "claude", name: "Claude Code", installed: true, defaultModel: "sonnet" })],
+      { delegate: "claude", model: "opus", savedAt: "t" },
+    );
+    expect(next).toMatch(/Preference saved: use Claude Code \(model opus\)/);
+    expect(next).toMatch(/Don't ask again/);
   });
 });

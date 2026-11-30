@@ -16,6 +16,7 @@ const TOOLS = [
   "coding_agents",
   "finish_coding_task",
   "get_coding_task_output",
+  "list_agent_models",
   "reply_to_coding_task",
   "setup_coding_agent",
   "start_coding_task",
@@ -46,7 +47,7 @@ async function rpc(
 }
 
 describe("MCP server", () => {
-  it("lists the seven tools and the bot instructions", async () => {
+  it("lists the eight tools and the bot instructions", async () => {
     const [client, serverTransport] = InMemoryTransport.createLinkedPair();
     const server = createServer();
     await server.connect(serverTransport);
@@ -261,6 +262,7 @@ describe("CLI", () => {
       "finish",
       "gc",
       "install-skill",
+      "models",
     ]) {
       expect(text).toContain(verb);
     }

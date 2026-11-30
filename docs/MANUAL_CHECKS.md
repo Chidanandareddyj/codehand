@@ -18,4 +18,6 @@ Automated coverage is in `test/`. These are the cases from the plan that still n
 | Computer was wiped | setup is safe to repeat. Not simulated |
 | A question about the code | `uses plan mode without auto-approve` |
 | Real OpenCode edits a repo | Not run. It would spend a signed-in provider. Do this once before trusting a bot with it |
+| Real Claude Code / Codex / Antigravity (`agy`) headless run | Not run. Confirm `claude -p --output-format stream-json --verbose`, `codex exec --json`, and `agy -p --output-format stream-json` resume + model flags on that machine |
+| Agent picker when several CLIs are installed | `coding_agents` `next` should ask which installed agent to continue with, then optional `list_agent_models` |
 | Grok Bot add-by-command | Not run from this machine |
